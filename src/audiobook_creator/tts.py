@@ -1,10 +1,13 @@
-"""Text-to-speech conversion with Phonon (HTTP), Kokoro or Qwen3-TTS."""
+"""Text-to-speech conversion with Drama 3 or Phonon (HTTP), Kokoro or Qwen3-TTS."""
 
+import base64
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -15,6 +18,7 @@ from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import soundfile as sf
+from num2words import num2words
 from rich.progress import (
     BarColumn,
     Progress,
@@ -127,10 +131,11 @@ class _PhononWorker:
         self.url = url.rstrip("/") + "/v1/audio/speech"
         self.voice = voice
 
+    def _body(self, text: str) -> dict:
+        return {"input": text, "voice": self.voice, "response_format": "wav"}
+
     def _speak(self, text: str) -> Tuple[np.ndarray, int]:
-        body = json.dumps(
-            {"input": text, "voice": self.voice, "response_format": "wav"}
-        ).encode()
+        body = json.dumps(self._body(text)).encode()
         request = urllib.request.Request(
             self.url, data=body, headers={"Content-Type": "application/json"}
         )
@@ -152,6 +157,55 @@ class _PhononWorker:
 
     def generate_batch(self, texts: List[str]) -> Tuple[List[np.ndarray], int]:
         results = [self._speak(text) for text in texts]
+        return [audio for audio, _ in results], results[0][1]
+
+
+VOICES_DIR = Path(__file__).parent / "voices"
+
+
+class _Drama3Worker(_PhononWorker):
+    """Fish Audio Drama 3 on SGLang-Omni, cloning a reference clip per request.
+
+    The clip goes inline as a data URI, so the server needs no shared files;
+    it caches the encoded reference. A batch is sent at once: the server runs
+    four requests together at 24x realtime on the 5090, against 9.5x one at a
+    time (2026-12-13).
+    """
+
+    def __init__(self, url: str, voice: str, sample: Path, transcript: str):
+        super().__init__(url, voice)
+        audio = base64.b64encode(Path(sample).read_bytes()).decode()
+        self.reference = {"audio_path": f"data:audio/wav;base64,{audio}", "text": transcript}
+
+    @staticmethod
+    def voices() -> List[str]:
+        return sorted(p.stem.title() for p in VOICES_DIR.glob("*.wav"))
+
+    @classmethod
+    def named(cls, url: str, voice: str) -> "_Drama3Worker":
+        sample = VOICES_DIR / f"{voice.lower()}.wav"
+        if not sample.exists():
+            raise ValueError(f"Unknown drama3 voice {voice!r}; packaged voices: "
+                             f"{', '.join(cls.voices())}, or pass --voice-sample")
+        return cls(url, voice, sample, sample.with_suffix(".txt").read_text().strip())
+
+    def _body(self, text: str) -> dict:
+        return {"input": text, "response_format": "wav", "references": [self.reference]}
+
+    def _speak(self, text: str) -> Tuple[np.ndarray, int]:
+        # Drama 3 samples, and now and then runs on: "zero zero zero..." up to
+        # the server's ~47 s output cap, which also loses the rest of the chunk.
+        # Speech is 16-21 characters a second, so audio far past that is re-read.
+        for _ in range(3):
+            audio, sr = super()._speak(text)
+            if len(audio) / sr <= len(text) / 12 + 3:
+                return audio, sr
+        print(f"warning: drama3 kept running long on: {text[:80]!r}", file=sys.stderr)
+        return audio, sr
+
+    def generate_batch(self, texts: List[str]) -> Tuple[List[np.ndarray], int]:
+        with ThreadPoolExecutor(len(texts)) as pool:
+            results = list(pool.map(self._speak, texts))
         return [audio for audio, _ in results], results[0][1]
 
 
@@ -189,6 +243,14 @@ class TTSConverter:
         # Settled, kind, middle-aged US voice; the best UTMOS (4.47) and the
         # calmest pace of the US voices on a self-help passage (2026-11-20).
         "phonon": "Hadley",
+        # Phonon's Hadley, cloned from voices/hadley.wav (a Phonon reading).
+        "drama3": "Hadley",
+    }
+
+    # Speech servers, each overridable by <ENGINE>_URL in the environment.
+    DEFAULT_URLS = {
+        "drama3": "http://127.0.0.1:8000",  # scripts/drama3-server on the 5090
+        "phonon": "http://phonon-tts.phonon-tts:8880",
     }
 
     # Silence between chunks, in seconds. Chunks are trimmed first.
@@ -210,8 +272,8 @@ class TTSConverter:
         voice_sample: Optional[str] = None,
         voice_text: Optional[str] = None,
         batch_size: int = 4,
-        tts_engine: str = "phonon",
-        tts_url: str = "http://phonon-tts.phonon-tts:8880",
+        tts_engine: str = "drama3",
+        tts_url: Optional[str] = None,
         clean_language: bool = False,
     ):
         """Initialize the TTS converter.
@@ -224,11 +286,12 @@ class TTSConverter:
             model_name: Qwen3-TTS model name or path (ignored for Kokoro)
             device: Device spec. "auto" to use all GPUs, "cuda:0", "cuda:0,cuda:1", or "cpu"
             output_format: Output audio format ("wav" or "mp3")
-            voice_sample: Path to a reference audio file for voice cloning (qwen3 only)
-            voice_text: Transcript of the voice sample (qwen3 only)
+            voice_sample: Path to a reference audio file for voice cloning (drama3, qwen3)
+            voice_text: Transcript of the voice sample (required for drama3)
             batch_size: Number of chunks to process per inference call (default 4)
-            tts_engine: TTS engine to use ("phonon", "qwen3" or "kokoro")
-            tts_url: Base URL of the speech server (phonon only)
+            tts_engine: TTS engine to use ("drama3", "phonon", "qwen3" or "kokoro")
+            tts_url: Base URL of the speech server (drama3, phonon); None uses
+                $DRAMA3_URL / $PHONON_URL, then DEFAULT_URLS
             clean_language: Read swear words as milder ones ("shit" as "crap")
         """
         self.output_dir = Path(output_dir)
@@ -242,7 +305,17 @@ class TTSConverter:
         self.batch_size = batch_size
         self.clean_language = clean_language
 
-        if tts_engine == "phonon":
+        if tts_engine in self.DEFAULT_URLS:
+            tts_url = (tts_url or os.environ.get(f"{tts_engine.upper()}_URL")
+                       or self.DEFAULT_URLS[tts_engine])
+        if tts_engine == "drama3" and voice_sample:
+            if not voice_text:
+                raise ValueError("drama3 clones with the sample's transcript: pass --voice-text")
+            self.voice = voice or Path(voice_sample).stem
+            self.workers = [_Drama3Worker(tts_url, self.voice, Path(voice_sample), voice_text)]
+        elif tts_engine == "drama3":
+            self.workers = [_Drama3Worker.named(tts_url, self.voice)]
+        elif tts_engine == "phonon":
             self.workers = [_PhononWorker(url=tts_url, voice=self.voice)]
         elif tts_engine == "kokoro":
             # Kokoro: single worker instance (handles its own device placement)
@@ -329,8 +402,10 @@ class TTSConverter:
         return max_bytes // self.BYTES_PER_SAMPLE
 
     def _normalize(self, text: str) -> str:
-        # Phonon reads digits, dates and percentages correctly on its own.
-        text = _normalize_for_tts(text, spell_numbers=self.tts_engine != "phonon")
+        # Phonon and Drama 3 read digits, dates and percentages correctly on
+        # their own (Drama 3: "39-year-old" in the 2026-12-13 comparison).
+        spell = self.tts_engine not in ("phonon", "drama3")
+        text = _normalize_for_tts(text, spell_numbers=spell)
         return _clean_language(text) if self.clean_language else text
 
     def _split_text_into_chunks(self, text: str) -> List[str]:
@@ -348,6 +423,10 @@ class TTSConverter:
             paragraph = paragraph.strip()
             if not paragraph:
                 continue
+            # A bare chapter number ("1.") as a chunk of its own: Drama 3 ran
+            # on into seconds of invented words in 2 of 4 tries; "One." is safe.
+            if re.fullmatch(r'\d{1,3}\.?', paragraph):
+                paragraph = num2words(int(paragraph.rstrip('.'))).capitalize() + '.'
             current: List[str] = []
             size = 0
             for sentence in _split_into_sentences(paragraph):

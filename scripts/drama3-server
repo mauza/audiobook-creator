@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Fish Audio Drama 3 (int4) on this desktop's RTX 5090, behind SGLang-Omni's
+# OpenAI-style /v1/audio/speech on 127.0.0.1:8000.
+#
+#   drama3-server install        venv + pinned sglang-omni + weights in $DRAMA3_HOME
+#   drama3-server up             free the 5090 (gpu off) and start the server
+#   drama3-server down           stop the server and give the 5090 back (gpu on)
+#   drama3-server status
+#   drama3-server run -- CMD...  up, run CMD, then down even if CMD fails
+#
+# Drama 3 needs ~26 GiB, so the 5090's LLM (SGLang Qwen4) is scaled to 0 while
+# it runs. `gpu off` re-arms its own auto-resume while the card is busy, so a
+# server left up never collides with the LLM coming back.
+set -euo pipefail
+
+HOME_DIR=${DRAMA3_HOME:-$HOME/.local/share/drama3}
+UNIT=drama3-server
+PORT=8000
+URL=http://127.0.0.1:$PORT
+SGLANG_OMNI_REV=a5220121342a61d7ca62946882548bd61e41b43b
+MODEL=fishaudio/drama-3-int4
+MODEL_REV=a6f588691a13b6607cb09f9800556487ab7aa0fe
+CODEC_REV=1de9996b6be38b745688de084d87a5633f714e4e   # fishaudio/s2-pro codec.pth
+
+healthy() { curl -sf "$URL/health" >/dev/null; }
+
+install() {
+  mkdir -p "$HOME_DIR"
+  cd "$HOME_DIR"
+  [[ -d sglang-omni ]] || git clone -q https://github.com/sgl-project/sglang-omni.git
+  git -C sglang-omni fetch -q origin
+  git -C sglang-omni checkout -q "$SGLANG_OMNI_REV"
+  [[ -x .venv/bin/python ]] || uv venv -q -p 3.11 .venv
+  # From inside the checkout, so uv applies its tool.uv.override-dependencies:
+  # descript-audiotools pins protobuf<3.20, which sglang 1.0 cannot use.
+  (cd sglang-omni && uv pip install -q -p ../.venv/bin/python --prerelease=allow -e ".[fishaudio]")
+  .venv/bin/hf download -q "$MODEL" --revision "$MODEL_REV" >/dev/null
+  .venv/bin/hf download -q fishaudio/s2-pro codec.pth --revision "$CODEC_REV" >/dev/null
+  echo "installed in $HOME_DIR"
+}
+
+serve() {
+  # Sized for a 32 GB card shared with the desktop (~2 GB): engine + vocoder
+  # take 85%, and reference encoding runs on the CPU because on the GPU it
+  # reserves 6 GiB that does not fit. 1024 output frames is ~47 s of audio, well
+  # over a 500-character chunk; 2048 does not fit beside the vocoder's CUDA
+  # graphs. Four running requests is what audiobook-creator sends at once.
+  local snapshot
+  snapshot=$(.venv/bin/hf download -q "$MODEL" --revision "$MODEL_REV")
+  export CUDA_HOME=/opt/cuda HF_HUB_OFFLINE=1
+  exec .venv/bin/sgl-omni serve \
+    --model-path "$snapshot" --model-name "$MODEL" \
+    --host 127.0.0.1 --port "$PORT" \
+    --tts_engine.engine.attention_backend triton \
+    --tts_engine.gpu_memory_fraction 0.68 \
+    --vocoder.gpu_memory_fraction 0.17 \
+    --tts_engine.factory.max_new_tokens 1024 \
+    --tts_engine.factory.max_running_requests 4 \
+    --preprocessing.gpu null \
+    --preprocessing.total_reserve_bytes null \
+    --preprocessing.factory.device cpu \
+    --preprocessing.factory.reference_encode_dtype float32 \
+    --preprocessing.factory.reference_encode_graph_max_seconds 0
+}
+
+up() {
+  if healthy; then echo "drama3 already up at $URL"; return; fi
+  [[ -x $HOME_DIR/.venv/bin/sgl-omni ]] || { echo "not installed: $0 install" >&2; exit 1; }
+  gpu off 12h >/dev/null
+  systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+  systemd-run --user --quiet --unit="$UNIT" --working-directory="$HOME_DIR" \
+    bash -c "exec '$(readlink -f "$0")' serve >> '$HOME_DIR/server.log' 2>&1"
+  wait-for -t 900 -i 5 -q -- sh -c "curl -sf $URL/health >/dev/null || ! systemctl --user is-active -q $UNIT"
+  if ! healthy; then
+    echo "drama3 failed to start; log: $HOME_DIR/server.log" >&2
+    tail -n 20 "$HOME_DIR/server.log" >&2
+    gpu on >/dev/null
+    exit 1
+  fi
+  echo "drama3 up at $URL"
+}
+
+down() {
+  systemctl --user stop "$UNIT" 2>/dev/null || true
+  gpu on >/dev/null
+  echo "drama3 down; 5090 LLM resuming"
+}
+
+case ${1:-} in
+  install) install ;;
+  serve) cd "$HOME_DIR" && serve ;;
+  up) up ;;
+  down) down ;;
+  status) healthy && echo "up at $URL" || echo "down"; gpu status | head -1 ;;
+  run)
+    shift; [[ ${1:-} == -- ]] && shift
+    up
+    trap down EXIT
+    "$@"
+    ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

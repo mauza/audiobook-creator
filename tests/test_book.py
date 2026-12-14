@@ -1,8 +1,12 @@
+import io
 import json
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 import pytest
+import soundfile as sf
 from ebooklib import epub
 
 from audiobook_creator.file_handlers import (
@@ -163,3 +167,71 @@ def test_m4b_has_a_marker_per_chapter_and_tags(tmp_path):
     duration = float(chapter["end_time"]) - float(chapter["start_time"])
     expected = 0.4 + 0.06 + 1.2 + 0.1 + 0.06 + 0.75 + 0.2 + 0.06 + 2.0
     assert duration == pytest.approx(expected, abs=0.05)
+
+
+def test_a_bare_chapter_number_is_spelled_out(tmp_path):
+    converter = TTSConverter(output_dir=str(tmp_path))
+    plan = converter._chunk_plan(converter._normalize("1.\n\nYou are not your thoughts. In 2019, 39 people agreed."))
+    assert [text for text, _ in plan] == ["One.", "You are not your thoughts. In 2019, 39 people agreed."]
+
+
+class _SpeechServer(ThreadingHTTPServer):
+    """Records /v1/audio/speech bodies and answers each with 0.1 s of silence."""
+
+    def __init__(self):
+        self.bodies = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(handler):
+                self.bodies.append(json.loads(handler.rfile.read(int(handler.headers["Content-Length"]))))
+                wav = io.BytesIO()
+                sf.write(wav, np.zeros(4410, np.float32), 44100, format="WAV")
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(wav.getvalue())
+
+            def log_message(handler, *args):
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+def test_drama3_clones_the_packaged_voice_inline(tmp_path, monkeypatch):
+    server = _SpeechServer()
+    monkeypatch.setenv("DRAMA3_URL", f"http://127.0.0.1:{server.server_port}")
+    converter = TTSConverter(output_dir=str(tmp_path))
+    wavs, sr = converter.workers[0].generate_batch(["One.", "Two.", "Three."])
+    server.shutdown()
+
+    assert (converter.tts_engine, converter.voice, sr, len(wavs)) == ("drama3", "Hadley", 44100, 3)
+    assert sorted(b["input"] for b in server.bodies) == ["One.", "Three.", "Two."]
+    [reference] = server.bodies[0]["references"]
+    assert reference["audio_path"].startswith("data:audio/wav;base64,UklGR")  # "RIFF"
+    assert reference["text"].startswith("You've shown it already")
+
+
+def test_drama3_voice_errors(tmp_path):
+    with pytest.raises(ValueError, match="packaged voices: Hadley"):
+        TTSConverter(output_dir=str(tmp_path), voice="Nobody")
+    with pytest.raises(ValueError, match="--voice-text"):
+        TTSConverter(output_dir=str(tmp_path), voice_sample=str(tmp_path / "x.wav"))
+
+
+def test_a_long_run_of_one_digit_is_cut_to_four():
+    text = _normalize_for_tts("a 0.00000000000 percent chance in 1999 or 2000", spell_numbers=False)
+    assert text == "a 0.0000 percent chance in 1999 or 2000"
+
+
+def test_drama3_rereads_a_chunk_that_runs_long(tmp_path, monkeypatch):
+    lengths = iter([47.0, 1.0])  # seconds: a runaway to the output cap, then normal
+    worker = TTSConverter(output_dir=str(tmp_path)).workers[0]
+    calls = []
+
+    def fake_speak(self, text):
+        calls.append(text)
+        return np.zeros(int(44100 * next(lengths)), np.float32), 44100
+
+    monkeypatch.setattr("audiobook_creator.tts._PhononWorker._speak", fake_speak)
+    audio, sr = worker._speak("Twenty-four characters.")
+    assert len(calls) == 2 and len(audio) == 44100

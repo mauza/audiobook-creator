@@ -13,7 +13,7 @@ console = Console()
 
 @click.group()
 def cli():
-    """Convert text to audiobooks with Phonon, Kokoro or Qwen3-TTS."""
+    """Convert text to audiobooks with Drama 3, Phonon, Kokoro or Qwen3-TTS."""
     pass
 
 
@@ -28,22 +28,22 @@ def cli():
 )
 @click.option(
     "--tts-engine",
-    type=click.Choice(["phonon", "qwen3", "kokoro"]),
-    default="phonon",
-    help="TTS engine: phonon (HTTP server), or qwen3/kokoro in-process (default: phonon)",
+    type=click.Choice(["drama3", "phonon", "qwen3", "kokoro"]),
+    default="drama3",
+    help="TTS engine: drama3 or phonon (HTTP servers), or qwen3/kokoro in-process (default: drama3)",
 )
 @click.option(
     "--tts-url",
-    envvar="PHONON_URL",
-    default="http://phonon-tts.phonon-tts:8880",
-    show_default=True,
-    help="Base URL of an OpenAI-compatible /v1/audio/speech server (phonon only; env PHONON_URL)",
+    default=None,
+    help="Base URL of the drama3/phonon /v1/audio/speech server (default: $DRAMA3_URL or "
+    "http://127.0.0.1:8000; $PHONON_URL or http://phonon-tts.phonon-tts:8880)",
 )
 @click.option(
     "--voice",
     "-v",
     default=None,
-    help="Speaker voice (phonon: Hadley, Everly, etc.; qwen3: Ryan, etc.; kokoro: af_heart, etc.)",
+    help="Speaker voice (drama3: Hadley; phonon: Hadley, Everly, etc.; qwen3: Ryan, etc.; "
+    "kokoro: af_heart, etc.)",
 )
 @click.option(
     "--language",
@@ -91,12 +91,12 @@ def cli():
     "--voice-sample",
     type=click.Path(exists=True),
     default=None,
-    help="Path to a reference audio file for voice cloning (10-30s, clean audio; qwen3 only)",
+    help="Reference audio to clone (10-30s, clean WAV; drama3 and qwen3)",
 )
 @click.option(
     "--voice-text",
     default=None,
-    help="Transcript of the voice sample (recommended for better quality; qwen3 only)",
+    help="Transcript of the voice sample (required for drama3; recommended for qwen3)",
 )
 @click.option(
     "--clean-language/--keep-language",
@@ -130,7 +130,7 @@ def convert_file(
 ):
     """Convert a text file to an audiobook."""
     try:
-        if tts_engine != "qwen3" and (voice_sample or voice_text):
+        if tts_engine not in ("qwen3", "drama3") and (voice_sample or voice_text):
             console.print(
                 "[yellow]Warning:[/yellow] Voice cloning (--voice-sample, --voice-text) "
                 f"is not supported with {tts_engine}. These options will be ignored."
@@ -179,22 +179,22 @@ def convert_file(
 )
 @click.option(
     "--tts-engine",
-    type=click.Choice(["phonon", "qwen3", "kokoro"]),
-    default="phonon",
-    help="TTS engine: phonon (HTTP server), or qwen3/kokoro in-process (default: phonon)",
+    type=click.Choice(["drama3", "phonon", "qwen3", "kokoro"]),
+    default="drama3",
+    help="TTS engine: drama3 or phonon (HTTP servers), or qwen3/kokoro in-process (default: drama3)",
 )
 @click.option(
     "--tts-url",
-    envvar="PHONON_URL",
-    default="http://phonon-tts.phonon-tts:8880",
-    show_default=True,
-    help="Base URL of an OpenAI-compatible /v1/audio/speech server (phonon only; env PHONON_URL)",
+    default=None,
+    help="Base URL of the drama3/phonon /v1/audio/speech server (default: $DRAMA3_URL or "
+    "http://127.0.0.1:8000; $PHONON_URL or http://phonon-tts.phonon-tts:8880)",
 )
 @click.option(
     "--voice",
     "-v",
     default=None,
-    help="Speaker voice (phonon: Hadley, Everly, etc.; qwen3: Ryan, etc.; kokoro: af_heart, etc.)",
+    help="Speaker voice (drama3: Hadley; phonon: Hadley, Everly, etc.; qwen3: Ryan, etc.; "
+    "kokoro: af_heart, etc.)",
 )
 @click.option(
     "--language",
@@ -226,12 +226,12 @@ def convert_file(
     "--voice-sample",
     type=click.Path(exists=True),
     default=None,
-    help="Path to a reference audio file for voice cloning (10-30s, clean audio; qwen3 only)",
+    help="Reference audio to clone (10-30s, clean WAV; drama3 and qwen3)",
 )
 @click.option(
     "--voice-text",
     default=None,
-    help="Transcript of the voice sample (recommended for better quality; qwen3 only)",
+    help="Transcript of the voice sample (required for drama3; recommended for qwen3)",
 )
 @click.option(
     "--clean-language/--keep-language",
@@ -263,7 +263,7 @@ def convert_text(
 ):
     """Convert text to an audiobook."""
     try:
-        if tts_engine != "qwen3" and (voice_sample or voice_text):
+        if tts_engine not in ("qwen3", "drama3") and (voice_sample or voice_text):
             console.print(
                 "[yellow]Warning:[/yellow] Voice cloning (--voice-sample, --voice-text) "
                 f"is not supported with {tts_engine}. These options will be ignored."

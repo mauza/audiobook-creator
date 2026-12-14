@@ -49,6 +49,10 @@ def _normalize_for_tts(text: str, spell_numbers: bool = True) -> str:
     text = re.sub(r'(?<=\d)–(?=\d)', ' to ', text)  # 2–5 percent
     text = text.replace('–', ', ')
     text = re.sub(r'\.( ?\.){2,}|…', '...', text)
+    # 0.00000000000 -> 0.0000: Drama 3 lost its place in a long run of one
+    # digit in 2 of 4 tries (gibberish, or zeros until its output cap); four
+    # was clean in 6 of 6. A listener can't count eleven zeros anyway.
+    text = re.sub(r'(\d)\1{4,}', r'\1\1\1\1', text)
 
     # Part II -> Part Two (TTS reads a bare "II" as "the second" or letters)
     def _replace_roman(m):
