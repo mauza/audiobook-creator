@@ -235,3 +235,109 @@ def test_drama3_rereads_a_chunk_that_runs_long(tmp_path, monkeypatch):
     monkeypatch.setattr("audiobook_creator.tts._PhononWorker._speak", fake_speak)
     audio, sr = worker._speak("Twenty-four characters.")
     assert len(calls) == 2 and len(audio) == 44100
+
+
+def test_phonon_requests_are_serial_and_speed_is_1_0(tmp_path, monkeypatch):
+    """Phonon pod is CPU-bound (2 cores): requests must run serially (1 in flight) and only use speed=1.0."""
+    import time
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    bodies = []
+
+    class TrackingHandler(BaseHTTPRequestHandler):
+        def do_POST(handler):
+            nonlocal in_flight, max_in_flight
+            with lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                bodies.append(json.loads(handler.rfile.read(int(handler.headers["Content-Length"]))))
+                time.sleep(0.03)
+                wav = io.BytesIO()
+                sf.write(wav, np.zeros(4410, np.float32), 44100, format="WAV")
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(wav.getvalue())
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        def log_message(handler, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TrackingHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("PHONON_URL", f"http://127.0.0.1:{server.server_port}")
+        converter = TTSConverter(output_dir=str(tmp_path), tts_engine="phonon")
+        assert len(converter.workers) == 1, (
+            f"Phonon created {len(converter.workers)} workers; must use a single serial worker "
+            "(2 concurrent streams drop Phonon from ~42x to ~31x realtime on its 2-core pod)"
+        )
+        wavs, sr = converter.workers[0].generate_batch(["One.", "Two.", "Three.", "Four."])
+    finally:
+        server.shutdown()
+
+    assert len(wavs) == 4 and sr == 44100
+    assert max_in_flight == 1, (
+        f"Phonon sent {max_in_flight} concurrent requests; Phonon requests must run serially "
+        "(1 stream ~42x vs 2 streams ~31x on the 2-core CPU-bound pod)"
+    )
+    assert [b["input"] for b in bodies] == ["One.", "Two.", "Three.", "Four."]
+    for body in bodies:
+        if "speed" in body:
+            assert body["speed"] == 1.0, (
+                f"Phonon request sent speed={body['speed']!r}; Phonon accepts only speed=1.0 (or omitted)"
+            )
+
+
+def test_drama3_batch_size_matches_server_cap():
+    """Drama 3 server's max_running_requests cap must match TTSConverter and CLI default --batch-size."""
+    import inspect
+    import re
+    from pathlib import Path
+
+    from audiobook_creator.cli import convert_file, convert_text
+
+    repo_root = Path(__file__).resolve().parent.parent
+    script = (repo_root / "scripts" / "drama3-server").read_text(encoding="utf-8")
+    m = re.search(r"--tts_engine\.factory\.max_running_requests\s+(\d+)", script)
+    assert m, "scripts/drama3-server must pin --tts_engine.factory.max_running_requests"
+    server_cap = int(m.group(1))
+
+    tts_default = inspect.signature(TTSConverter.__init__).parameters["batch_size"].default
+    assert tts_default == server_cap, (
+        f"TTSConverter default batch_size={tts_default} != scripts/drama3-server max_running_requests={server_cap}"
+    )
+    for cmd in (convert_file, convert_text):
+        opt = next(p for p in cmd.params if p.name == "batch_size")
+        assert opt.default == server_cap, (
+            f"CLI {cmd.name} default --batch-size={opt.default} != drama3-server cap {server_cap}"
+        )
+
+
+def test_generated_audiobook_and_story_folders_are_gitignored_and_untracked():
+    """Generated files under audiobooks/ and stories/ must stay gitignored and never be tracked in Git."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    for folder in ("audiobooks", "stories"):
+        ignored = subprocess.run(
+            ["git", "-C", str(repo_root), "check-ignore", "-q", f"{folder}/sample.m4b"],
+            capture_output=True,
+        )
+        assert ignored.returncode == 0, (
+            f"{folder}/ is not gitignored in .gitignore; never commit generated files under audiobooks/ or stories/"
+        )
+        tracked = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", f"{folder}/"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert not tracked, (
+            f"Generated files under {folder}/ are tracked in Git ({tracked}); "
+            "never commit generated files under audiobooks/ or stories/"
+        )
